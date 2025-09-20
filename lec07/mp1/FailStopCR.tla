@@ -251,24 +251,15 @@ HeadTailCorrect ==
 -----------------------------------------------------------------------------
 \* Liveness Property
 
-\* Weak fairness for all actions
-FSCRFairness == 
-    /\ \A rid \in RID : WF_<<srvReplied, srvVals, srvReqs, resps, reqs, failed, head, tail>>(IssueRead(rid))
-    /\ \A wid \in WID : WF_<<srvReplied, srvVals, srvReqs, resps, reqs, failed, head, tail>>(IssueWrite(wid))
-    /\ \A s \in SERVERS : 
-        /\ WF_<<srvReplied, srvVals, srvReqs, resps, reqs, failed, head, tail>>(
-            \E o \in Req : 
-                /\ s \notin failed
-                /\ Len(srvReqs[s]) > 0
-                /\ o = Head(srvReqs[s])
-                /\ (DropRead(o, s) \/ DropWrite(o, s) \/ ServerReads(o, s) \/ ServerWrites(o, s)))
-
 EventualResponse ==
     \A req \in Req :
         <> (\E i \in DOMAIN resps : resps[i].id = req.id)
 
-FSCRSpec == FSCRInit /\ [][FSCRNext]_<<srvReplied, srvVals, srvReqs, resps, reqs, failed, head, tail>> /\ FSCRFairness
-\* Type invariant
+FSCRSpec ==
+    FSCRInit
+    /\ [][FSCRNext]_<<srvReplied, srvVals, srvReqs, resps, reqs, failed, head, tail>>
+    /\ WF_<<srvReplied, srvVals, srvReqs, resps, reqs, failed, head, tail>>(FSCRNext)
+
 THEOREM FSCRSpec => [] FSCRTypeOK
 
 =============================================================================
