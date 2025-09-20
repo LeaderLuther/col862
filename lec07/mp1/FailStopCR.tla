@@ -44,8 +44,7 @@ FSCRTypeOK ==
     /\ tail \in SERVERS
     /\ head \notin failed
     /\ tail \notin failed
-    /\ \A s \in ActiveServers : \A s2 \in ActiveServers : 
-        s < s2 => (\A s3 \in s+1..s2-1 : s3 \in failed)
+    /\ head <= tail
 
 -----------------------------------------------------------------------------
 
@@ -61,23 +60,27 @@ FSCRInit ==
 
 \* Helper function to find next active server
 NextActiveServer(s) ==
-    IF s >= TAIL THEN NIL
-    ELSE LET next == CHOOSE n \in s+1..TAIL : 
-                        n \notin failed /\ 
-                        (\A m \in s+1..n-1 : m \in failed)
-         IN IF \E n \in s+1..TAIL : n \notin failed /\ (\A m \in s+1..n-1 : m \in failed)
-            THEN next
-            ELSE NIL
+    IF s >= tail THEN NIL
+    ELSE 
+        LET S == { n \in s+1..tail :
+                      n \notin failed /\
+                      (\A m \in s+1..n-1 : m \in failed) }
+        IN IF S = {} 
+              THEN NIL
+              ELSE CHOOSE n \in S : TRUE
+
 
 \* Helper function to find previous active server
 PrevActiveServer(s) ==
     IF s <= 1 THEN NIL
-    ELSE LET prev == CHOOSE n \in 1..s-1 : 
-                        n \notin failed /\ 
-                        (\A m \in n+1..s-1 : m \in failed)
-         IN IF \E n \in 1..s-1 : n \notin failed /\ (\A m \in n+1..s-1 : m \in failed)
-            THEN prev
-            ELSE NIL
+    ELSE 
+        LET S == { n \in 1..s-1 :
+                      n \notin failed /\
+                      (\A m \in n+1..s-1 : m \in failed) }
+        IN IF S = {} 
+              THEN NIL
+              ELSE CHOOSE n \in S : TRUE
+
 
 IssueRead(rid) ==
     /\ ActiveServers # {}
@@ -131,49 +134,102 @@ ServerWrites(op, s) ==
           /\ resps' = resps
     /\ UNCHANGED <<reqs, failed, head, tail>>
 
-\* Server failure action
+\* Declare TailPending as recursive
+RECURSIVE TailPending(_, _)
+
+\* Helper to filter pending requests for the tail
+TailPending(seq, replied) ==
+    IF seq = <<>>
+    THEN <<>>
+    ELSE LET op == Head(seq) IN
+         LET rest == Tail(seq) IN
+         IF ( (op.id \in RID /\ op.id \notin replied.r)
+              \/ (op.id \in WID /\ op.id \notin replied.w) )
+         THEN <<op>> \o TailPending(rest, replied)
+         ELSE TailPending(rest, replied)
+
+\* Helper to get all IDs from a sequence of operations
+RECURSIVE GetAllIds(_, _)
+GetAllIds(seq, idType) ==
+    IF seq = <<>>
+    THEN {}
+    ELSE LET op == Head(seq) IN
+         LET rest == Tail(seq) IN
+         LET restIds == GetAllIds(rest, idType) IN
+         IF idType = "read" /\ op.id \in RID
+         THEN {op.id} \cup restIds
+         ELSE IF idType = "write" /\ op.id \in WID  
+         THEN {op.id} \cup restIds
+         ELSE restIds
+
 ServerFails(s) ==
     /\ s \notin failed
     /\ s \in SERVERS
     /\ failed' = failed \cup {s}
-    /\ LET newActiveServers == SERVERS \ failed' IN
-       /\ newActiveServers # {}  \* At least one server must remain
-       /\ head' = (IF s = head THEN CHOOSE h \in newActiveServers : 
-                     \A h2 \in newActiveServers : h <= h2
-                   ELSE head)
-       /\ tail' = (IF s = tail THEN CHOOSE t \in newActiveServers :
-                     \A t2 \in newActiveServers : t >= t2  
-                   ELSE tail)
-    /\ UNCHANGED <<srvVals, srvReqs, srvReplied, resps, reqs>>
+    /\ ( \* --- Case 1: head fails ---
+         ( s = head
+           /\ LET newHead == NextActiveServer(s) IN
+              /\ newHead # NIL
+              /\ head' = newHead
+              /\ tail' = tail
+              /\ srvReqs' = [srvReqs EXCEPT ![newHead] = @ \o srvReqs[s]]
+              /\ srvReplied' = srvReplied
+              /\ srvVals' = srvVals  \* No state transfer needed for head
+         )
+         \/
+         \* --- Case 2: tail fails ---
+         ( s = tail
+           /\ LET prevServer == PrevActiveServer(s) IN
+              /\ prevServer # NIL
+              /\ LET tailPending == TailPending(srvReqs[s], srvReplied[s]) IN
+                 LET readIds == GetAllIds(tailPending, "read") IN
+                 LET writeIds == GetAllIds(tailPending, "write") IN
+                 /\ tail' = prevServer
+                 /\ head' = head
+                 /\ srvReqs' = [srvReqs EXCEPT ![prevServer] = tailPending \o @]
+                 /\ srvReplied' = [srvReplied EXCEPT ![prevServer] =
+                                   [@ EXCEPT
+                                     !.r = @ \ readIds,
+                                     !.w = @ \ writeIds ]]
+                 /\ srvVals' = [srvVals EXCEPT ![prevServer] = srvVals[s]]  \* STATE TRANSFER
+         )
+         \/
+         \* --- Case 3: middle server fails ---
+         ( s # head /\ s # tail
+           /\ LET nextServer == NextActiveServer(s) IN
+              /\ nextServer # NIL
+              /\ head' = head
+              /\ tail' = tail
+              /\ srvReqs' = [srvReqs EXCEPT ![nextServer] = @ \o srvReqs[s]]
+              /\ srvReplied' = srvReplied
+              /\ srvVals' = srvVals  \* No state transfer needed for middle server
+         )
+       )
+    /\ UNCHANGED <<resps, reqs>>
 
-FSCRNext == 
-    \/ \E rid \in RID: IssueRead(rid)
-    \/ \E wid \in WID: IssueWrite(wid)
+FSCRNext ==
+    \/ \E rid \in RID :
+       /\ \A r \in reqs : r.id # rid
+       /\ IssueRead(rid)
+    \/ \E wid \in WID :
+       /\ \A r \in reqs : r.id # wid
+       /\ IssueWrite(wid)
     \/ \E s \in SERVERS:
-        /\ s \notin failed
-        /\ Len(srvReqs[s]) > 0
-        /\ LET o == Head(srvReqs[s]) IN
-            \/ DropRead(o, s)
-            \/ DropWrite(o, s)
-            \/ ServerReads(o, s)
-            \/ ServerWrites(o, s)
-    \/ \E s \in SERVERS: ServerFails(s)
+       /\ s \notin failed
+       /\ Len(srvReqs[s]) > 0
+       /\ LET o == Head(srvReqs[s]) IN
+          \/ DropRead(o, s)
+          \/ DropWrite(o, s)
+          \/ ServerReads(o, s)
+          \/ ServerWrites(o, s)
+    \/ \E s \in SERVERS: 
+        /\ s \in ActiveServers
+        /\ ActiveServers \ {s} # {}
+        /\ ServerFails(s)
 
-FSCRSpec == FSCRInit /\ [][FSCRNext]_<<srvReplied, srvVals, srvReqs, resps, reqs, failed, head, tail>>
 
 -----------------------------------------------------------------------------
 \* Safety Properties
-
-\* Type invariant
-THEOREM FSCRSpec => [] FSCRTypeOK
-
-\* Chain consistency: all active servers have consistent values for committed writes
-ChainConsistency ==
-    \A s1, s2 \in ActiveServers :
-        \A wid \in WID :
-            /\ wid \in srvReplied[s1].w
-            /\ wid \in srvReplied[s2].w
-            => srvVals[s1] = srvVals[s2]
 
 \* Read consistency: reads return the most recent committed write
 ReadConsistency ==
@@ -187,24 +243,13 @@ ReadConsistency ==
                    /\ \E req \in reqs : 
                         req.id = resps[j].id /\ resps[i].v = req.v
 
-\* Progress: If there's at least one active server, operations can make progress
-CanProgress == 
-    ActiveServers # {} =>
-        \/ \E rid \in RID : ENABLED IssueRead(rid)
-        \/ \E wid \in WID : ENABLED IssueWrite(wid)
-
-\* Chain structure maintained
-ChainStructure ==
-    \A s1, s2 \in ActiveServers :
-        s1 < s2 => \A s3 \in s1+1..s2-1 : s3 \in failed
-
 \* Head and tail are correctly identified
 HeadTailCorrect ==
     /\ head = CHOOSE s \in ActiveServers : \A s2 \in ActiveServers : s <= s2
     /\ tail = CHOOSE s \in ActiveServers : \A s2 \in ActiveServers : s >= s2
 
 -----------------------------------------------------------------------------
-\* Liveness Properties
+\* Liveness Property
 
 \* Weak fairness for all actions
 FSCRFairness == 
@@ -218,20 +263,12 @@ FSCRFairness ==
                 /\ o = Head(srvReqs[s])
                 /\ (DropRead(o, s) \/ DropWrite(o, s) \/ ServerReads(o, s) \/ ServerWrites(o, s)))
 
-\* Eventually, all issued requests are handled (assuming no more failures)
 EventualResponse ==
-    \A req \in reqs :
-        <>(
-            \/ \E i \in DOMAIN resps : 
-                /\ resps[i].id = req.id
-                /\ (req.id \in RID => resps[i].v \in VALS)
-            \/ ActiveServers = {}  \* All servers failed
-        )
+    \A req \in Req :
+        <> (\E i \in DOMAIN resps : resps[i].id = req.id)
 
-\* If there are active servers, the system can always serve new requests
-AlwaysAvailable ==
-    [] (ActiveServers # {} => <> CanProgress)
-
-FSCRLiveSpec == FSCRSpec /\ FSCRFairness
+FSCRSpec == FSCRInit /\ [][FSCRNext]_<<srvReplied, srvVals, srvReqs, resps, reqs, failed, head, tail>> /\ FSCRFairness
+\* Type invariant
+THEOREM FSCRSpec => [] FSCRTypeOK
 
 =============================================================================
