@@ -1,18 +1,18 @@
 ------------------------------ MODULE FailStopCR ------------------------------------
-(* Chain Replication with Fail-Stop Failures *)
+(* Chain Replication with Fail-Stop Failures and Dynamic Server Addition *)
 
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANT VALS
 CONSTANT NIL
 CONSTANT INITVAL
+CONSTANT INITTAIL        \* Initial number of servers (constant)
 ASSUME INITVAL \in VALS
+ASSUME INITTAIL \in Nat /\ INITTAIL > 0
 
 CONSTANTS RID, WID
 ASSUME RID \cap WID = {}
 
-CONSTANT TAIL
-SERVERS == 1..TAIL
 INITHEAD == 1
 
 VARIABLE srvVals,       \* Current value at each server
@@ -22,7 +22,10 @@ VARIABLE srvVals,       \* Current value at each server
          reqs,          \* Set of requests. Just for proving equivalence
          failed,        \* Set of failed servers
          head,          \* Current head server
-         tail           \* Current tail server
+         tail,          \* Current tail server
+         TAIL           \* Current maximum server number (variable)
+
+SERVERS == 1..TAIL      \* Dynamic set based on current TAIL value
 
 RdReq == [id: RID]
 WrReq == [id: WID, v: VALS]
@@ -45,18 +48,21 @@ FSCRTypeOK ==
     /\ head \notin failed
     /\ tail \notin failed
     /\ head <= tail
+    /\ TAIL \in Nat
+    /\ TAIL >= INITTAIL     \* TAIL can only grow from initial value
 
 -----------------------------------------------------------------------------
 
 FSCRInit ==
-    /\ srvVals = [s \in SERVERS |-> INITVAL]
-    /\ srvReqs = [s \in SERVERS |-> <<>>]
-    /\ srvReplied = [s \in SERVERS |-> [r |-> {}, w |-> {}]]
+    /\ srvVals = [s \in 1..INITTAIL |-> INITVAL]
+    /\ srvReqs = [s \in 1..INITTAIL |-> <<>>]
+    /\ srvReplied = [s \in 1..INITTAIL |-> [r |-> {}, w |-> {}]]
     /\ resps = <<>>
     /\ reqs = {}
     /\ failed = {}
     /\ head = INITHEAD
-    /\ tail = TAIL
+    /\ tail = INITTAIL
+    /\ TAIL = INITTAIL
 
 \* Helper function to find next active server
 NextActiveServer(s) ==
@@ -87,7 +93,7 @@ IssueRead(rid) ==
     /\ LET op == [id |-> rid] IN
        /\ reqs' = reqs \cup {op}
        /\ srvReqs' = [srvReqs EXCEPT ![tail] = Append(@, op)]
-       /\ UNCHANGED <<srvVals, srvReplied, resps, failed, head, tail>>
+       /\ UNCHANGED <<srvVals, srvReplied, resps, failed, head, tail, TAIL>>
     
 IssueWrite(wid) ==
     /\ ActiveServers # {}
@@ -95,21 +101,21 @@ IssueWrite(wid) ==
         LET op == [id |-> wid, v |-> v] IN
         /\ reqs' = reqs \cup {op}
         /\ srvReqs' = [srvReqs EXCEPT ![head] = Append(@, op)]
-        /\ UNCHANGED <<srvVals, srvReplied, resps, failed, head, tail>>
+        /\ UNCHANGED <<srvVals, srvReplied, resps, failed, head, tail, TAIL>>
 
 DropRead(op, s) ==
     /\ s \notin failed
     /\ op.id \in RID 
     /\ op.id \in srvReplied[s].r
     /\ srvReqs' = [srvReqs EXCEPT ![s] = Tail(@)]
-    /\ UNCHANGED <<srvVals, resps, srvReplied, reqs, failed, head, tail>>
+    /\ UNCHANGED <<srvVals, resps, srvReplied, reqs, failed, head, tail, TAIL>>
 
 DropWrite(op, s) ==
     /\ s \notin failed
     /\ op.id \in WID 
     /\ op.id \in srvReplied[s].w
     /\ srvReqs' = [srvReqs EXCEPT ![s] = Tail(@)]
-    /\ UNCHANGED <<srvVals, resps, srvReplied, reqs, failed, head, tail>>
+    /\ UNCHANGED <<srvVals, resps, srvReplied, reqs, failed, head, tail, TAIL>>
 
 ServerReads(op, s) == 
     /\ s \notin failed
@@ -117,7 +123,7 @@ ServerReads(op, s) ==
     /\ op.id \notin srvReplied[s].r
     /\ srvReplied' = [srvReplied EXCEPT ![s] = [@ EXCEPT !.r = @ \union {op.id}]]
     /\ resps' = Append(resps, [id |-> op.id, v |-> srvVals[s]])
-    /\ UNCHANGED <<srvVals, srvReqs, reqs, failed, head, tail>>
+    /\ UNCHANGED <<srvVals, srvReqs, reqs, failed, head, tail, TAIL>>
 
 ServerWrites(op, s) ==
     /\ s \notin failed
@@ -132,7 +138,7 @@ ServerWrites(op, s) ==
        \/ /\ nextServer # NIL
           /\ srvReqs' = [srvReqs EXCEPT ![nextServer] = Append(@, op)]
           /\ resps' = resps
-    /\ UNCHANGED <<reqs, failed, head, tail>>
+    /\ UNCHANGED <<reqs, failed, head, tail, TAIL>>
 
 \* Declare TailPending as recursive
 RECURSIVE TailPending(_, _)
@@ -205,7 +211,112 @@ ServerFails(s) ==
               /\ srvVals' = srvVals  \* No state transfer needed for middle server
          )
        )
+    /\ UNCHANGED <<resps, reqs, TAIL>>
+
+\* Helper to filter read requests from a sequence
+RECURSIVE FilterReads(_, _)
+FilterReads(seq, replied) ==
+    IF seq = <<>>
+    THEN <<>>
+    ELSE LET op == Head(seq) IN
+         LET rest == Tail(seq) IN
+         IF op.id \in RID /\ op.id \notin replied.r
+         THEN <<op>> \o FilterReads(rest, replied)
+         ELSE FilterReads(rest, replied)
+
+\* Helper to filter non-read requests from a sequence  
+RECURSIVE FilterNonReads(_, _)
+FilterNonReads(seq, replied) ==
+    IF seq = <<>>
+    THEN <<>>
+    ELSE LET op == Head(seq) IN
+         LET rest == Tail(seq) IN
+         IF op.id \in WID /\ op.id \notin replied.w
+         THEN <<op>> \o FilterNonReads(rest, replied)
+         ELSE FilterNonReads(rest, replied)
+
+\* Add a new server after the current tail
+ServerSingleAdd ==
+    /\ ActiveServers # {}                           \* Must have active servers
+    /\ LET newServer == TAIL + 1 IN
+       LET readRequests == FilterReads(srvReqs[tail], srvReplied[tail]) IN
+       LET nonReadRequests == FilterNonReads(srvReqs[tail], srvReplied[tail]) IN
+       LET readIds == GetAllIds(readRequests, "read") IN
+       /\ \* Expand TAIL to include new server
+          TAIL' = newServer
+       /\ \* Update tail pointer to new server
+          tail' = newServer
+       /\ \* Create new functions with extended domains
+          srvVals' = [s \in 1..newServer |-> 
+                        IF s = newServer THEN srvVals[tail] 
+                        ELSE srvVals[s]]
+       /\ srvReqs' = [s \in 1..newServer |-> 
+                        IF s = newServer THEN readRequests
+                        ELSE IF s = tail THEN nonReadRequests
+                        ELSE srvReqs[s]]
+       /\ srvReplied' = [s \in 1..newServer |-> 
+                           IF s = newServer THEN [r |-> srvReplied[tail].r, w |-> srvReplied[tail].w]
+                           ELSE IF s = tail THEN [r |-> {}, w |-> srvReplied[s].w]
+                           ELSE srvReplied[s]]
+    /\ UNCHANGED <<resps, reqs, failed, head>>
+
+\* Tail fails while new server is being added - replace tail atomically
+TailFailsDuringAdd ==
+    /\ ActiveServers # {}                           \* Must have active servers
+    /\ tail \notin failed                           \* Current tail is not failed yet
+    /\ LET newServer == TAIL + 1 IN
+       LET tailPending == TailPending(srvReqs[tail], srvReplied[tail]) IN
+       /\ \* Mark current tail as failed
+          failed' = failed \cup {tail}
+       /\ \* Expand TAIL and set new tail
+          TAIL' = newServer
+       /\ tail' = newServer
+       /\ \* If failing tail was also head, update head too
+          head' = IF tail = head THEN newServer ELSE head
+       /\ \* Create new server with state from failed tail
+          srvVals' = [s \in 1..newServer |-> 
+                        IF s = newServer THEN srvVals[tail]
+                        ELSE srvVals[s]]
+       /\ \* Move ALL pending requests from failed tail to new server
+          srvReqs' = [s \in 1..newServer |-> 
+                        IF s = newServer THEN tailPending
+                        ELSE srvReqs[s]]
+       /\ \* Transfer reply tracking to new server
+          srvReplied' = [s \in 1..newServer |-> 
+                           IF s = newServer THEN [r |-> srvReplied[tail].r, w |-> srvReplied[tail].w]
+                           ELSE srvReplied[s]]
     /\ UNCHANGED <<resps, reqs>>
+
+\* Add two new servers simultaneously after the current tail
+ServerDoubleAdd ==
+    /\ ActiveServers # {}                           \* Must have active servers
+    /\ LET newServer1 == TAIL + 1 IN
+       LET newServer2 == TAIL + 2 IN
+       LET readRequests == FilterReads(srvReqs[tail], srvReplied[tail]) IN
+       LET nonReadRequests == FilterNonReads(srvReqs[tail], srvReplied[tail]) IN
+       LET readIds == GetAllIds(readRequests, "read") IN
+       /\ \* Expand TAIL to include both new servers
+          TAIL' = newServer2
+       /\ \* Update tail pointer to second new server
+          tail' = newServer2
+       /\ \* Create new functions with both servers
+          srvVals' = [s \in 1..newServer2 |-> 
+                        IF s = newServer1 THEN srvVals[tail]     \* First new server gets current state
+                        ELSE IF s = newServer2 THEN srvVals[tail] \* Second new server gets current state
+                        ELSE srvVals[s]]
+       /\ \* Move read requests to new tail (server2), keep writes at old tail
+          srvReqs' = [s \in 1..newServer2 |-> 
+                        IF s = newServer2 THEN readRequests      \* New tail gets reads
+                        ELSE IF s = tail THEN nonReadRequests    \* Old tail keeps writes
+                        ELSE IF s = newServer1 THEN <<>>         \* First new server starts empty
+                        ELSE srvReqs[s]]
+       /\ \* Transfer reply tracking appropriately
+          srvReplied' = [s \in 1..newServer2 |-> 
+                           IF s = newServer2 THEN [r |-> srvReplied[tail].r, w |-> srvReplied[tail].w]
+                           ELSE IF s = newServer1 THEN [r |-> {}, w |-> srvReplied[tail].w]
+                           ELSE IF s = tail THEN [r |-> {}, w |-> srvReplied[s].w]
+                           ELSE srvReplied[s]]
+    /\ UNCHANGED <<resps, reqs, failed, head>>
 
 FSCRNext ==
     \/ \E rid \in RID :
@@ -226,8 +337,10 @@ FSCRNext ==
         /\ s \in ActiveServers
         /\ ActiveServers \ {s} # {}
         /\ ServerFails(s)
-
-
+    \/ ServerSingleAdd
+    \/ TailFailsDuringAdd
+    \/ ServerDoubleAdd
+    
 -----------------------------------------------------------------------------
 \* Safety Properties
 
@@ -257,8 +370,8 @@ EventualResponse ==
 
 FSCRSpec ==
     FSCRInit
-    /\ [][FSCRNext]_<<srvReplied, srvVals, srvReqs, resps, reqs, failed, head, tail>>
-    /\ WF_<<srvReplied, srvVals, srvReqs, resps, reqs, failed, head, tail>>(FSCRNext)
+    /\ [][FSCRNext]_<<srvReplied, srvVals, srvReqs, resps, reqs, failed, head, tail, TAIL>>
+    /\ WF_<<srvReplied, srvVals, srvReqs, resps, reqs, failed, head, tail, TAIL>>(FSCRNext)
 
 THEOREM FSCRSpec => [] FSCRTypeOK
 
